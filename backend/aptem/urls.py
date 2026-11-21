@@ -2,9 +2,12 @@ from django.urls import path
 
 from . import views
 from . import review_document_views
+from . import table_views
 
 
 urlpatterns = [
+    path("tables/", table_views.table_list, name="aptem-table-list"),
+    path("tables/<str:key>/", table_views.table_rows, name="aptem-table-rows"),
     path("learners/<int:learner_id>/review-documents/", review_document_views.learner_documents, name="review-document-list"),
     path("review-documents/<int:document_id>/file/", review_document_views.download_document, name="review-document-file"),
     path("auth/status/", views.auth_status, name="aptem-auth-status"),
