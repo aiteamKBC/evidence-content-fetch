@@ -1,0 +1,18 @@
+[Unit]
+Description=Aptem -> Neon nightly sync (modern reviews + evidence)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@APP_USER@
+Group=@APP_GROUP@
+WorkingDirectory=@ROOT@/backend
+ExecStart=@ROOT@/scripts/nightly_sync.sh
+# Kill a run that hangs; per-learner / per-evidence transactions make this safe.
+TimeoutStartSec=10h
+Nice=5
+# Override tunables with: sudo systemctl edit aptem-nightly.service
+# [Service]
+# Environment=NIGHTLY_WORKERS=3
+# Environment=NIGHTLY_RUN_EVIDENCE=1

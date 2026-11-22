@@ -115,7 +115,10 @@ class Command(BaseCommand):
                 write_json(output / 'candidates.json', candidates)
                 write_json(output / 'stored.json', stored)
             connection.close()
-            node = root / '.playwright-runtime' / 'playwright' / 'driver' / 'node.exe'
+            # Project-local Playwright driver: node.exe on Windows, node on Linux (VPS).
+            # APTEM_NODE_BINARY overrides it if the runtime lives elsewhere.
+            node = Path(os.environ.get('APTEM_NODE_BINARY') or (
+                root / '.playwright-runtime' / 'playwright' / 'driver' / ('node.exe' if os.name == 'nt' else 'node')))
             collector = root / 'scripts' / 'capture-aptem-modern.cjs'
             if not node.exists() or not collector.exists():
                 raise ValueError('Project-local Playwright runtime or collector is missing')

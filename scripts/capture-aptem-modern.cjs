@@ -107,7 +107,10 @@ async function main() {
     expected_learner_ids: candidates.filter(c => !selected || selected.has(String(c.aptem_id))).map(c => String(c.aptem_id)),
     queued: queue.length, completed: 0, updated_at: new Date().toISOString()};
   atomicJson(manifestPath, manifest);
-  const browser = await chromium.launch({headless: true, channel: 'chrome'});
+  // Installed Google Chrome by default. On a server without Chrome (e.g. ARM VPS)
+  // set APTEM_BROWSER_CHANNEL= (empty) to use Playwright's bundled Chromium.
+  const channel = process.env.APTEM_BROWSER_CHANNEL ?? 'chrome';
+  const browser = await chromium.launch({headless: true, ...(channel ? {channel} : {})});
   const context = await browser.newContext({userAgent: 'Mozilla/5.0'});
   let requests = 0, retries = 0, completed = 0, cursor = 0;
   const started = Date.now();

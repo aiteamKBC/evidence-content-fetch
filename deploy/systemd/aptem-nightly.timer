@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the Aptem -> Neon sync every night at 00:00 (@TIMEZONE@)
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 @TIMEZONE@
+# If the VPS was off/rebooting at midnight, run as soon as it is back.
+Persistent=true
+AccuracySec=1min
+Unit=aptem-nightly.service
+
+[Install]
+WantedBy=timers.target
