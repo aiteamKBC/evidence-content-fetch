@@ -1,14 +1,18 @@
 """Reconcile a verified Modern inventory in recoverable learner transactions.
 
-Only the two reconciliation metadata keys are changed on existing reviews.
-Historical rows/content are retained. No Aptem calls or physical deletion exist.
+On existing reviews only the two reconciliation metadata keys are changed, plus
+the `status` and `completed_date` columns, which follow `aptem_modern` in the
+same learner transaction (see `column_writes`). Historical rows/content are
+retained. No Aptem calls or physical deletion exist.
 """
 import hashlib
 import json
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import connection, transaction
@@ -20,6 +24,8 @@ from .review_signatures import load_verified, write_verified
 MEMBERSHIP_KEY = 'aptem_modern'
 DOCUMENT_KEY = 'aptem_classic_document'
 INSTANCE = 'kentbusinesscollege.aptem.co.uk'
+# Modern dates are 'source_wall_clock': Aptem's UK local time without an offset.
+SOURCE_TIMEZONE = ZoneInfo('Europe/London')
 
 
 class StageApplyError(ReviewSyncError):
@@ -162,6 +168,63 @@ def load_stage(path):
     return summary, learners, rows
 
 
+def _status_key(value):
+    return re.sub(r'[^a-z0-9]+', '', str(value or '').casefold())
+
+
+def column_status(membership):
+    """`status` column value for Aptem's source_status; None means keep the column."""
+    value = str((membership or {}).get('source_status') or '').strip()
+    if not value:
+        return None
+    if _status_key(value) in ('complete', 'completed'):
+        return 'Completed'
+    if _status_key(value) == 'awaitingsignature':
+        return 'Awaiting Signature'
+    return display_status(value)
+
+
+def column_completed(membership):
+    """`completed_date` instant (UTC) for Aptem's completed_at; None means keep the column."""
+    membership = membership or {}
+    value = membership.get('completed_at')
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if parsed.tzinfo is None:
+        if membership.get('date_semantics') != 'source_wall_clock':
+            raise ValueError('completed_at has no offset and no source_wall_clock semantics')
+        parsed = parsed.replace(tzinfo=SOURCE_TIMEZONE)
+    return parsed.astimezone(timezone.utc)
+
+
+def _instant(value):
+    if value is None or isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+
+
+def column_writes(previous, membership):
+    """(status, completed_date) to write; None = keep. Equal values are never rewritten,
+    so the "Feedback" outbox trigger only fires for real changes. Formatting-only status
+    differences (AwaitingSignature/Awaiting Signature) count as equal, and completed_date
+    is compared to the second because Aptem Modern lists whole seconds."""
+    previous = previous or {}
+    status = column_status(membership)
+    if status is not None and _status_key(status) == _status_key(previous.get('status_before')):
+        status = None
+    completed = column_completed(membership)
+    before = _instant(previous.get('completed_date_before'))
+    if completed is not None and before is not None and before.replace(microsecond=0) == completed:
+        completed = None
+    return status, completed.isoformat() if completed else None
+
+
+def _columns_match(status, completed_date, membership):
+    return column_writes({'status_before': status, 'completed_date_before': completed_date},
+                         membership) == (None, None)
+
+
 def _historic_marker(learner_id, review_id, sample):
     return {'schema_version': sample['schema_version'], 'source': sample['source'],
         'instance': sample['instance'], 'aptem_learner_id': learner_id,
@@ -209,20 +272,24 @@ def plan_stage(learners, stage_rows, stored_rows):
         previous = stored.get(key)
         if previous:
             _protect_newer(previous, row['membership'])
+        status, completed = column_writes(previous, row['membership'])
         same = (previous and previous.get('modern_before') == row['membership']
-                and previous.get('document_before') == row['document'])
+                and previous.get('document_before') == row['document']
+                and status is None and completed is None)
         changes.append({'kind': 'unchanged' if same else ('update' if previous else 'insert'),
                         'identity': key, 'local_id': previous['id'] if previous else None,
-                        'membership': row['membership'], 'document': row['document'], 'source': row['source']})
+                        'membership': row['membership'], 'document': row['document'], 'source': row['source'],
+                        'status': status, 'completed_date': completed})
     for key, previous in stored.items():
         learner, review = key
         if (learner in samples and key not in staged
                 and 'enrol' not in str(previous.get('review_type', '')).lower()):
             marker = _historic_marker(learner, review, samples[learner])
             _protect_newer(previous, marker)
+            # A marker has no source_status/completed_at, so both columns are kept.
             changes.append({'kind': 'unchanged' if previous.get('modern_before') == marker else 'historical',
                             'identity': key, 'local_id': previous['id'], 'membership': marker,
-                            'document': None, 'source': None})
+                            'document': None, 'source': None, 'status': None, 'completed_date': None})
     return changes
 
 
@@ -238,37 +305,46 @@ def _review_payload(source):
 def _stored(cursor, lms_ids, identity, *, lock=False):
     cursor.execute('''SELECT r.id,r.learner_id,r.aptem_review_id,r.review_type,
         r.review_data->%s,r.review_data->%s,
-        coalesce(r.review_data ? %s,false),coalesce(r.review_data ? %s,false)
+        coalesce(r.review_data ? %s,false),coalesce(r.review_data ? %s,false),
+        r.status,r.completed_date
         FROM "Learner".reviews r WHERE r.learner_id=ANY(%s) ORDER BY r.id'''
         + (' FOR UPDATE' if lock else ''),
         [MEMBERSHIP_KEY, DOCUMENT_KEY, MEMBERSHIP_KEY, DOCUMENT_KEY, lms_ids])
     result = []
-    for pk, lms, review, kind, modern, document, has_modern, has_document in cursor.fetchall():
+    for (pk, lms, review, kind, modern, document, has_modern, has_document,
+         status, completed) in cursor.fetchall():
         if review is None:
             continue
+        completed = _instant(completed)
         result.append({'id': pk, 'lms_learner_id': lms, 'aptem_learner_id': identity[str(lms)],
                        'aptem_review_id': _id(review), 'review_type': kind,
                        'modern_before': _json(modern), 'document_before': _json(document),
-                       'modern_present': has_modern, 'document_present': has_document})
+                       'modern_present': has_modern, 'document_present': has_document,
+                       'status_before': status,
+                       'completed_date_before': completed.isoformat() if completed else None})
     return result
 
 
 def _verify_current(cursor, lms_ids, identity, staged):
-    cursor.execute('''SELECT learner_id,aptem_review_id,review_data->%s,review_data->%s
+    cursor.execute('''SELECT learner_id,aptem_review_id,review_data->%s,review_data->%s,status,completed_date
         FROM "Learner".reviews WHERE learner_id=ANY(%s)
         AND review_data->%s->>'current'='true' ''',
         [MEMBERSHIP_KEY, DOCUMENT_KEY, lms_ids, MEMBERSHIP_KEY])
-    actual = {}
-    for lms, review, modern, document in cursor.fetchall():
+    actual, stale_columns = {}, 0
+    for lms, review, modern, document, status, completed in cursor.fetchall():
         key = identity[str(lms)], _id(review)
         if key in actual:
             raise ValueError('Duplicate identity in current membership readback')
         actual[key] = (_json(modern), _json(document))
+        stale_columns += not _columns_match(status, completed, actual[key][0])
     expected = {(row['learner_id'], row['review_id']): (row['membership'], row['document']) for row in staged}
     if actual != expected:
         missing, extra = sorted(expected.keys() - actual.keys()), sorted(actual.keys() - expected.keys())
         raise ValueError(f'Exact Modern readback differs: {len(missing)} missing, {len(extra)} extra; '
                          'or membership/document metadata differs')
+    if stale_columns:
+        raise ValueError(f'Readback: {stale_columns} current reviews have status/completed_date '
+                         'columns that differ from their Aptem membership')
 
 
 def _write_changes(cursor, changes, learner, canonical, journal_path, journal):
@@ -276,17 +352,24 @@ def _write_changes(cursor, changes, learner, canonical, journal_path, journal):
     mutations = [change for change in changes if change['kind'] != 'unchanged']
     for change in mutations:
         if change['kind'] == 'insert':
-            change['local_id'] = _insert_review(cursor, change['source'], canonical)
+            change['local_id'] = _insert_review(cursor, change['source'], canonical, change['membership'])
             journal['inserted_ids'].append(change['local_id'])
     payload = [{'id': change['local_id'], 'review_id': change['identity'][1],
                 'membership': change['membership'], 'document': change['document'],
-                'write_document': change['document'] is not None} for change in mutations]
+                'write_document': change['document'] is not None,
+                'status': change.get('status'), 'completed_date': change.get('completed_date')}
+               for change in mutations]
     if payload:
+        # NULL status/completed_date = keep the column. Same statement as the JSON, so the
+        # "Feedback".review_feedback_outbox trigger fires inside this learner transaction.
         cursor.execute('''UPDATE "Learner".reviews r SET review_data=
             coalesce(r.review_data,'{}'::jsonb) || jsonb_build_object(%s,p.membership)
-            || CASE WHEN p.write_document THEN jsonb_build_object(%s,p.document) ELSE '{}'::jsonb END
+            || CASE WHEN p.write_document THEN jsonb_build_object(%s,p.document) ELSE '{}'::jsonb END,
+            status=coalesce(p.status,r.status),
+            completed_date=coalesce(p.completed_date,r.completed_date)
             FROM jsonb_to_recordset(%s::jsonb) AS p(
-                id bigint,review_id text,membership jsonb,document jsonb,write_document boolean)
+                id bigint,review_id text,membership jsonb,document jsonb,write_document boolean,
+                status text,completed_date timestamptz)
             WHERE r.id=p.id AND r.learner_id=%s AND r.aptem_review_id::text=p.review_id
             RETURNING r.id''', [MEMBERSHIP_KEY, DOCUMENT_KEY, json.dumps(payload), canonical])
         if {row[0] for row in cursor.fetchall()} != {change['local_id'] for change in mutations}:
@@ -295,7 +378,7 @@ def _write_changes(cursor, changes, learner, canonical, journal_path, journal):
     write_verified(journal_path, journal)
 
 
-def _insert_review(cursor, source, canonical):
+def _insert_review(cursor, source, canonical, membership=None):
     """Same metadata layout as save_live_review, but NEVER upsert an unseen row.
 
     A concurrent importer inserting this identity must produce a uniqueness
@@ -303,6 +386,7 @@ def _insert_review(cursor, source, canonical):
     that was absent from our durable before-image.
     """
     payload = _review_payload(source)
+    status, completed = column_status(membership), column_completed(membership)
     review_id, learner = _id(payload['Id']), _id(payload['LearnerId'])
     data = {'aptem_learner_id': learner, 'aptem_review_id': review_id, 'live_odata': payload}
     encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
@@ -316,8 +400,9 @@ def _insert_review(cursor, source, canonical):
             l.full_name,l.email,now(),now(),now(),now()
         FROM "Learner".learners l WHERE l.id=%s AND l.aptem_id::text=%s RETURNING id''',
         [review_id, (payload.get('Name') or '').strip(), payload['Type'].strip(),
-         payload.get('OwnerName'), payload.get('PlannedDate'), payload.get('CompletedDate'),
-         display_status(payload.get('Status')), source_url, encoded,
+         payload.get('OwnerName'), payload.get('PlannedDate'),
+         completed.isoformat() if completed else payload.get('CompletedDate'),
+         status or display_status(payload.get('Status')), source_url, encoded,
          hashlib.sha256(encoded.encode()).hexdigest(),
          'Aptem metadata only; review content has not been verified.', canonical, learner])
     row = cursor.fetchone()

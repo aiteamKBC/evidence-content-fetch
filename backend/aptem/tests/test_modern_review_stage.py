@@ -37,7 +37,8 @@ def stored_row(review='100', learner='10', lms=1):
     return {'id': int(review), 'lms_learner_id': lms, 'aptem_learner_id': learner,
             'aptem_review_id': review, 'review_type': 'Progress Review',
             'modern_before': None, 'document_before': None,
-            'modern_present': False, 'document_present': False}
+            'modern_present': False, 'document_present': False,
+            'status_before': 'Awaiting Signature', 'completed_date_before': None}
 
 
 class FakeDatabase:
@@ -74,7 +75,8 @@ class FakeDatabase:
         elif 'SELECT r.id,r.learner_id' in sql:
             self.result = [(r['id'], r['lms_learner_id'], r['aptem_review_id'], r['review_type'],
                             r['modern_before'], r['document_before'],
-                            r['modern_present'], r['document_present'])
+                            r['modern_present'], r['document_present'],
+                            r['status_before'], r['completed_date_before'])
                            for r in self.rows if r['lms_learner_id'] in params[-1]]
         elif sql.startswith('UPDATE'):
             self.updates += 1
@@ -85,11 +87,14 @@ class FakeDatabase:
                 row['modern_before'], row['modern_present'] = change['membership'], True
                 if change['write_document']:
                     row['document_before'], row['document_present'] = change['document'], True
+                row['status_before'] = change['status'] or row['status_before']
+                row['completed_date_before'] = change['completed_date'] or row['completed_date_before']
                 self.result.append((row['id'],))
         elif 'SELECT learner_id,aptem_review_id' in sql:
             if self.fail_for_learner in params[2]:
                 raise ValueError('Injected readback failure after metadata update')
-            self.result = [(r['lms_learner_id'], r['aptem_review_id'], r['modern_before'], r['document_before'])
+            self.result = [(r['lms_learner_id'], r['aptem_review_id'], r['modern_before'], r['document_before'],
+                            r['status_before'], r['completed_date_before'])
                            for r in self.rows if r['lms_learner_id'] in params[2]
                            and (r['modern_before'] or {}).get('current') is True]
         else:
@@ -221,3 +226,76 @@ class ModernReviewStageTests(SimpleTestCase):
             self.assertEqual(loaded[0]['mode'], summary['mode'])
             (root / 'reviews.sqlite3').write_bytes(b'changed')
             with self.assertRaises(ValueError): stage.load_stage(root)
+
+
+class ReviewColumnSyncTests(SimpleTestCase):
+    """status/completed_date follow aptem_modern; NULL/absent keys keep the column."""
+
+    def test_status_normalization(self):
+        self.assertEqual(stage.column_status({'source_status': 'Complete'}), 'Completed')
+        self.assertEqual(stage.column_status({'source_status': 'COMPLETED '}), 'Completed')
+        self.assertEqual(stage.column_status({'source_status': 'AwaitingSignature'}), 'Awaiting Signature')
+        self.assertEqual(stage.column_status({'source_status': 'NotScheduled'}), 'Not Scheduled')
+        self.assertEqual(stage.column_status({'source_status': 'Scheduled'}), 'Scheduled')
+        self.assertIsNone(stage.column_status({}))
+        self.assertIsNone(stage.column_status({'source_status': ''}))
+
+    def test_wall_clock_completed_at_is_london_time(self):
+        bst = {'completed_at': '2026-09-07T15:58:47', 'date_semantics': 'source_wall_clock'}
+        gmt = {'completed_at': '2026-02-13T11:50:37', 'date_semantics': 'source_wall_clock'}
+        self.assertEqual(stage.column_completed(bst).isoformat(), '2026-09-07T14:58:47+00:00')
+        self.assertEqual(stage.column_completed(gmt).isoformat(), '2026-02-13T11:50:37+00:00')
+        self.assertIsNone(stage.column_completed({'completed_at': None}))
+        with self.assertRaisesRegex(ValueError, 'offset'):
+            stage.column_completed({'completed_at': '2026-02-13T11:50:37'})
+
+    def test_writes_only_real_changes(self):
+        member = {**membership(), 'source_status': 'Completed', 'completed_at': '2026-09-07T15:58:47',
+                  'date_semantics': 'source_wall_clock'}
+        stored = {'status_before': 'Completed', 'completed_date_before': '2026-09-07T14:58:47.594710+00:00'}
+        self.assertEqual(stage.column_writes(stored, member), (None, None))
+        stored = {'status_before': 'Scheduled', 'completed_date_before': None}
+        self.assertEqual(stage.column_writes(stored, member), ('Completed', '2026-09-07T14:58:47+00:00'))
+        formatting = {**membership(), 'source_status': 'Awaiting Signature'}
+        self.assertEqual(stage.column_writes({'status_before': 'AwaitingSignature'}, formatting), (None, None))
+        # Absent/empty keys keep the old column values.
+        absent = {k: v for k, v in membership().items() if k not in ('source_status', 'completed_at')}
+        self.assertEqual(stage.column_writes({'status_before': 'Completed',
+                                              'completed_date_before': '2026-01-01T00:00:00+00:00'}, absent),
+                         (None, None))
+        self.assertEqual(stage.column_writes({'status_before': 'Completed'}, membership())[1], None)
+
+    def test_stale_column_alone_is_an_update(self):
+        row, stored = staged_row(), stored_row()
+        stored['modern_before'], stored['document_before'] = deepcopy(row['membership']), deepcopy(row['document'])
+        self.assertEqual(stage.plan_stage({'10': {'status': 'ok'}}, [row], [stored])[0]['kind'], 'unchanged')
+        stored['status_before'] = 'Scheduled'
+        change = stage.plan_stage({'10': {'status': 'ok'}}, [row], [stored])[0]
+        self.assertEqual((change['kind'], change['status']), ('update', 'Awaiting Signature'))
+
+    def test_historical_marker_keeps_columns(self):
+        learners = {'10': {'status': 'ok', 'membership': membership()}}
+        change = stage.plan_stage(learners, [], [{**stored_row(), 'status_before': 'Scheduled'}])[0]
+        self.assertEqual((change['kind'], change['status'], change['completed_date']), ('historical', None, None))
+
+    def test_apply_writes_columns_with_json_and_readback_checks_them(self):
+        row = staged_row()
+        row['membership'].update(source_status='Completed', completed_at='2026-11-25T10:38:57',
+                                 date_semantics='source_wall_clock', tab='finished')
+        initial = [{**stored_row(), 'status_before': 'Not Scheduled'}]
+        learners = {'10': {'status': 'ok', 'lms_learner_id': '1'}}
+        db = FakeDatabase(initial, {'1': '10'})
+        with TemporaryDirectory() as folder, patch.object(stage, 'load_stage', return_value=({}, learners, [row])), \
+                patch.object(stage, 'connection', db), patch.object(stage.transaction, 'atomic', db.atomic):
+            root = Path(folder)
+            write(root / 'checksums.json', {})
+            result = stage.apply_stage(root, root / 'backup.json', apply=True)
+            self.assertTrue(result['exact_current_ids'])
+            self.assertEqual(db.rows[0]['status_before'], 'Completed')
+            self.assertEqual(db.rows[0]['completed_date_before'], '2026-11-25T10:38:57+00:00')
+            journal = stage.load_verified(root / 'backup.learners' / 'learner-10-1.json')
+            self.assertEqual(journal['before'][0]['status_before'], 'Not Scheduled')
+            self.assertEqual(journal['after'][0]['status'], 'Completed')
+        db.rows[0]['status_before'] = 'Scheduled'
+        with self.assertRaisesRegex(ValueError, 'columns that differ'):
+            stage._verify_current(db, [1], {'1': '10'}, [row])

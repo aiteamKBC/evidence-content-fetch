@@ -8,8 +8,9 @@ summary alone.
 ## How traffic reaches the app (fixed, don't change it)
 
 - The VPS has a hosting control panel with a site called **"Aptem Reviews"** of
-  type **Web Server (Proxy)**. It forwards every request for the domain to
-  **`127.0.0.1:8037`**. The panel also owns the domain and the TLS certificate.
+  type **Web Server (Proxy)**. It forwards every request for the site to
+  **`127.0.0.1:8037`**. There is no domain: users open `http://72.62.133.105`
+  (plus a port if the panel uses one).
 - **nginx is banned on this server.** Don't install, configure or recommend
   nginx, and don't write nginx config or snippets. Don't install any other web
   server or reverse proxy either (no Apache, Caddy, Traefik or certbot). The
@@ -50,6 +51,45 @@ summary alone.
   unit templates with `@ROOT@`, `@APP_USER@` and `@APP_GROUP@` placeholders,
   rendered by an idempotent installer run with sudo.
 
+## Playwright and browsers: not part of the web service
+
+- The web app (`aptem/urls.py` → `views.py`, `review_document_views.py`,
+  `table_views.py` and the services they import) does **not** use Playwright,
+  Chrome or subprocesses. It talks to Aptem with plain `requests`
+  (`services/aptem_auth.py`, `services/evidence_downloader.py`), to Azure Blob
+  for review PDFs (`services/review_pdf_transfer.py`), and to OpenAI for
+  analysis (`services/evidence_analyser.py`).
+- Playwright and Chrome are used only by the nightly capture
+  (`capture_modern_reviews` → `scripts/capture-aptem-modern.cjs`), and
+  `deploy/install_vps.sh` already installs them. Don't install browsers or
+  Playwright for gunicorn, and don't add browser paths or display settings to
+  the web unit. Keep the hardening from breaking the nightly job: it is a
+  separate unit, so `aptem-web.service` hardening must not be copied onto it.
+- Several management commands (`probe_aptem_reviews`, `sync_visible_aptem_reviews`
+  and others) launch browsers too. They're manual or old tools; leave them alone.
+
+## Long-running requests (affects the gunicorn timeout)
+
+Some API endpoints do heavy work inside the HTTP request: they download from
+Aptem, extract text and call OpenAI before replying. Examples are
+`process_source_next`, `process_evidence_batch`, `process_source_item` and
+`retry_evidence` in `backend/aptem/views.py`. A batch can be up to
+`APTEM_MAX_BATCH_SIZE` (100) files, with `APTEM_REQUEST_DELAY_SECONDS` (1.5 s)
+between files and up to `APTEM_REQUEST_TIMEOUT_SECONDS` (120 s) per download.
+Gunicorn's default 30 s timeout would kill those workers partway through.
+
+- Measure the realistic duration: read the code and check how the frontend
+  (`frontend/src/main.tsx`) calls these endpoints and with what batch size.
+  Then set `--timeout` to cover it, and tell me the number and the reasoning.
+- Use `gthread` workers with a few threads, so one long request doesn't block
+  every other user.
+- Tell me which panel proxy timeout I need to set (at least the gunicorn
+  timeout). Otherwise the panel cuts the connection first.
+- Don't move this work to a task queue (Celery or similar) in this change.
+  Just flag it as a possible follow-up.
+- Cookie refresh during a download rewrites `backend/.env`
+  (`aptem_auth.write_env_value`). The web unit must keep write access to that file.
+
 ## Security requirement (must fix before going live)
 
 `backend/aptem/permissions.py` grants staff access with no login to any request
@@ -64,12 +104,13 @@ entry is whatever the client sent.
   verify it took effect. Ask me before changing the code default, because local
   dev relies on it.
 - Unauthenticated requests to `/api/evidence-tool/...` through the public
-  domain must be rejected. Test it with curl, including with spoofed
+  address (`http://72.62.133.105`) must be rejected. Test it with curl, including with spoofed
   `X-Forwarded-For: 127.0.0.1` and `Host: localhost` headers.
 
 Also make sure production `.env` has `DJANGO_DEBUG=False`, a real
 `DJANGO_SECRET_KEY` (not `dev-only-change-me`), and `DJANGO_ALLOWED_HOSTS` and
-`DJANGO_CSRF_TRUSTED_ORIGINS` set to the real domain. Never print secret values.
+`DJANGO_CSRF_TRUSTED_ORIGINS` set to the server's public IP (there is no
+domain; see task 2). Never print secret values.
 Show variable names only.
 
 ## Tasks
@@ -81,10 +122,21 @@ Show variable names only.
    - `STATIC_ROOT` (e.g. `<repo>/backend/staticfiles`) so `collectstatic` works.
    - WhiteNoise middleware directly after `SecurityMiddleware`, with compressed
      manifest static storage.
-   - `SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")`, plus
-     secure cookies and HSTS only when not DEBUG. Confirm the panel actually
-     sends `X-Forwarded-Proto` before relying on it. If it doesn't, tell me
-     rather than enabling `SECURE_SSL_REDIRECT`, which would cause a redirect loop.
+   - **There is no domain.** The site is reached at `http://72.62.133.105`
+     (plain HTTP, no TLS certificate). `DJANGO_ALLOWED_HOSTS` holds the
+     server IP and `DJANGO_CSRF_TRUSTED_ORIGINS` holds `http://72.62.133.105[:port]`.
+   - Put every HTTPS-only setting behind one env flag, `DJANGO_HTTPS`, which
+     defaults to `False`: `SECURE_PROXY_SSL_HEADER`, `SESSION_COOKIE_SECURE`,
+     `CSRF_COOKIE_SECURE`, HSTS and `SECURE_SSL_REDIRECT`. With it off, admin
+     login must work over plain HTTP. Secure cookies over HTTP silently break
+     login, and HSTS on an IP address can lock browsers out. When
+     `manage.py check --deploy` warns about these settings, explain that they
+     are deliberately off because the site has no TLS. Don't "fix" them.
+   - Tell me plainly that over HTTP, admin passwords and evidence contents
+     travel unencrypted. Suggest either a free hostname (sslip.io or DuckDNS,
+     with a certificate issued by the panel), after which I set `DJANGO_HTTPS=True`,
+     or a firewall rule allowing the site's port only from the college's IP.
+     Don't do either one without asking me.
 3. Serve the React build from Django, since there is no other web server:
    - Serve `frontend/dist/assets/*` (hashed files) through WhiteNoise, for
      example via `WHITENOISE_ROOT` or by adding `dist` to the static files,
@@ -141,9 +193,9 @@ Show variable names only.
   routes didn't break any of them.
 - `systemctl status aptem-web` is active. A reload keeps it up.
 - `ss -ltnp | grep 8037` shows gunicorn on `127.0.0.1:8037` only.
-  From outside the server, `curl http://<server-ip>:8037` must fail.
-- `curl http://127.0.0.1:8037/...` directly, then the same through the public
-  domain:
+  From outside the server, `curl http://72.62.133.105:8037` must fail.
+- `curl http://127.0.0.1:8037/...` directly, then the same through the
+  panel's public address (`http://72.62.133.105`):
   - `/` and a deep SPA route return `index.html`.
   - `/assets/<hashed file>` and `/static/admin/css/base.css` return 200 with cache headers.
   - Unauthenticated API calls are rejected, including with spoofed localhost headers.
